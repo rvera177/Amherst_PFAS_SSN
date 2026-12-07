@@ -1,5 +1,5 @@
 
-#   title: "Mill River PFAS: SSN object development"
+#  title: "Mill River PFAS: SSN object development"
 # author: "Matthew Fuller and Raul Vera"
 # date: "September 28, 2026"
 
@@ -67,7 +67,7 @@ mdl_lookup <- tibble(result_col = pfas_result_cols) |>
   mutate(compound_clean = sub("_Results$", "", result_col)) |>
   left_join(mdl_table |> select(compound_clean, mdl_ng_l), by = "compound_clean")
 
-# Every result column must have an MDL, and the compounds in the data must match 00_config.R
+# Every result column needs to have an MDL, and the compounds need to match 00_PFAS naming.R
 stopifnot(!anyNA(mdl_lookup$mdl_ng_l),
           setequal(mdl_lookup$compound_clean, pfas_individual))
 
@@ -78,6 +78,18 @@ for (i in seq_len(nrow(mdl_lookup))) {
   if (is.na(mdl_v)) next
   S_clean[[col]] <- ifelse(S_clean[[col]] < mdl_v, 0, S_clean[[col]])
 }
+
+# One coordinate per site, shared by all sampling events (from the combined SSN object Matt built)
+n0 <- nrow(S_clean)
+S_clean <- S_clean |> #read in the reach assigned SSN_Coordinates
+  dplyr::left_join(readr::read_csv("../data/site_coordinates_SSN.csv", show_col_types = FALSE),
+                   by = c("Sampling_Event", "Sample_Name"))
+stopifnot(nrow(S_clean) == n0,        # make sure join didn't duplicate rows
+          !anyNA(S_clean$SSN_LONG),  # make sure every sample found its site
+          dplyr::n_distinct(S_clean$SSN_LONG, S_clean$SSN_LAT) == 33)  # each site has one coord
+
+S_clean <- S_clean |> dplyr::mutate(Site_Name = site_name, site_name = NULL)
+stopifnot(!anyNA(S_clean$Site_Name), dplyr::n_distinct(S_clean$Site_Name) == 33)
 
 # Functional head groups (pfas_groups) are defined in 00_PFAS_naming.R
 
@@ -95,12 +107,12 @@ prepare_event <- function(df) {
     ) |>
     # Compute PFAS40 total across all individual compounds
     mutate(PFAS40 = rowSums(
-      across(all_of(intersect(pfas_result_cols, names(df)))),
-      na.rm = TRUE)
-    ) |>
+      across(all_of(intersect(pfas_result_cols, names(df)))),na.rm = TRUE)) |>
     mutate(HI = as.vector(
-      as.matrix(df[paste0(names(hi), "_Results")]) %*% (1/hi))
-    ) |>
+      as.matrix(df[paste0(names(hi), "_Results")]) %*% (1/hi))) |>
+    mutate(PFAS6 = rowSums(df[paste0(pfas6, "_Results")], na.rm = TRUE)) |>
+    mutate(CAT = as.vector(
+      as.matrix(df[paste0(names(cat_lc50), "_Results")]) %*% (1e6 / cat_lc50)) ) |>
     # Strip _Results suffix from compound columns
     rename_with(~ gsub("_Results$", "", .x)) |>
     # Add log1p transformed columns for all numeric PFAS columns
@@ -110,8 +122,7 @@ prepare_event <- function(df) {
           gsub("_Results$", "",
                c(pfas_result_cols,
                  paste0(names(pfas_groups),
-                 "_Results"),
-                 "HI"))
+                 "_Results"), "PFAS6"))
         ),
         .fns  = list(log1p = ~ log1p(.x)),
         .names = "log1p_{.col}"
@@ -134,12 +145,30 @@ S_list <- sampling_events |>
       prepare_event()
   })
 
+# Creating the combined SSN with all events stacked. 
+# Sites with repeat obs share identical coordinates (SSN_LONG/SSN_LAT)
+# so they get the same locID in the SSN. Sampling_Event is the event label/feature.
+S_list$Sall <- dplyr::bind_rows(S_list) |>
+  dplyr::mutate(OBSPRED_ID = dplyr::row_number())
+
+#creating versions of each SSN object with Knightly removed. 
+# Sensitivity sets: same data with Knightly removed (the network/LSN is unchanged)
+stopifnot("Knightly" %in% S_list$Sall$Site_Name)   # guards against a name mismatch
+has_knightly <- purrr::map_lgl(S_list, \(d) "Knightly" %in% d$Site_Name)
+S_noK <- S_list[has_knightly] |>
+  purrr::map(\(d) d |> dplyr::filter(Site_Name != "Knightly") |>
+               dplyr::mutate(OBSPRED_ID = dplyr::row_number()))
+names(S_noK) <- paste0(names(S_noK), "_noKnightly")
+S_list <- c(S_list, S_noK)
+message("Added sensitivity sets: ", paste(names(S_noK), collapse = ", "))
+
+
 #Make the spatial objects 
 make_obs_sf <- function(S_event) {
   # build points from CSV coordinates
   obs_pts <- S_event |>
     sf::st_as_sf(
-      coords = c("Long", "Lat"),
+      coords = c("SSN_LONG", "SSN_LAT"), # reach assigned coordinates
       crs    = 4326
     ) |>
     sf::st_transform(crs = 5070) |>

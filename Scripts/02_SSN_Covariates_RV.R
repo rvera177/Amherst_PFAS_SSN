@@ -150,6 +150,7 @@ pop_full <- rast("../data/raster/usa_pop_2025_CN_100m_R2025A_v1.tif")
 
 # Amherst, MA is roughly 42-43°N, 72-73°W. Added buffer for safety
 pop_cropped <- crop(pop_full, ext(-73.5, -71.5, 41.5, 43.5))
+pop_cropped <- terra::ifel(is.na(pop_cropped), 0, pop_cropped)   #na's become zero population
 writeRaster(pop_cropped, "../data/raster/pop_2025_cropped.tif", overwrite = TRUE)
 
 # Setting up covariate list for models
@@ -380,7 +381,7 @@ if (length(new_covs) > 0) {
   
   # Merge old + new
   if (!is.null(results_old)) {
-    results <- left_join(results_old, results_new, by = "reach_id")
+    results <- left_join(results_old, dplyr::select(results_new, -basin_area_km2), by = "reach_id")
   } else {
     results <- results_new
   }
@@ -628,6 +629,78 @@ riparian_covariates |>
 
 write_csv(riparian_covariates, "../data/RVsummary_riparian_covariates.csv")
 saveRDS(riparian_covariates,   "../data/RVsummary_riparian_covariates.rds")
+
+## ---- 8c. Lentic reaches (NHDPlusHR waterbodies) ----------------------------
+# A reach is lentic (1) if at least `lentic_min_frac` of its LENGTH lies inside an NHDPlusHR
+# waterbody polygon (lake/pond, reservoir, wetland complex), otherwise it's assigned lotic (0).
+# reach_id comes straight from the SSN shapefile, so renumbering ID's won't alter lentic/lotic assignments
+# since they are assigned by spatial overlap.
+
+library(nhdplusTools)
+
+lentic_min_frac <- 0.5     # minimum percent of a reach length inside a waterbody to call it lentic
+wb_buffer_m     <- 0       # pad polygons by a few metres if any flowlines are at polygon edges
+wb_ftypes       <- NULL    # e.g. c(390, 436, 466) to keep only some waterbody types; NULL = all
+manual_lentic   <- c()     # reach_ids to force to lentic if needed
+manual_lotic    <- c()     # reach_ids to force to lotic
+hu4             <- "0108"  # NHDPlusHR HUC4 for the study area (Connecticut River)
+wb_cache        <- "../data/shp/NHDHR_waterbodies_clip.gpkg"
+
+# Download the HUC4 geodatabase (large) then clip waterbodies to the study area
+# It's cached so you only need to do this once
+if (!file.exists(wb_cache)) {
+  hr_dir <- nhdplusTools::download_nhdplushr(nhd_dir = "../data/nhdplushr", hu_list = hu4)
+  wb_all <- nhdplusTools::get_nhdplushr(hr_dir, layers = "NHDWaterbody")$NHDWaterbody |>
+    sf::st_transform(sf::st_crs(stream_edges_sf))
+  study_box <- sf::st_as_sfc(sf::st_bbox(stream_edges_sf)) |> sf::st_buffer(1000)
+  wb_clip <- wb_all[lengths(sf::st_intersects(wb_all, study_box)) > 0, ]
+  sf::st_write(wb_clip, wb_cache, delete_dsn = TRUE, quiet = TRUE)
+}
+wb <- sf::st_read(wb_cache, quiet = TRUE) |> sf::st_make_valid() #wb sf object
+
+ftype_col <- grep("^ftype$", names(wb), ignore.case = TRUE, value = TRUE) #feature type
+if (length(ftype_col) == 1) {
+  print(table(wb[[ftype_col]]))    # waterbody types in the study area 
+  #Water body numbers are 390 lake/pond, 436 reservoir, 466 swamp/marsh
+  if (!is.null(wb_ftypes)) wb <- wb[wb[[ftype_col]] %in% wb_ftypes, ]
+}
+
+wb_u  <- wb |> sf::st_buffer(wb_buffer_m) |> sf::st_union() |> sf::st_make_valid()
+inter <- suppressWarnings(sf::st_intersection(stream_edges_sf, wb_u)) |>
+  sf::st_collection_extract("LINESTRING")           # drop point touches
+in_m  <- tapply(as.numeric(sf::st_length(inter)), inter$reach_id, sum)
+
+lentic_df <- tibble::tibble(reach_id = stream_edges_sf$reach_id,
+                            len_m    = as.numeric(sf::st_length(stream_edges_sf))) |>
+  dplyr::mutate(in_wb_m     = dplyr::coalesce(as.numeric(in_m[as.character(reach_id)]), 0),
+                lentic_frac = pmin(in_wb_m / len_m, 1),
+                is_lentic   = as.numeric(lentic_frac >= lentic_min_frac))
+
+lentic_df$is_lentic[lentic_df$reach_id %in% manual_lentic] <- 1
+lentic_df$is_lentic[lentic_df$reach_id %in% manual_lotic]  <- 0
+
+stopifnot(!anyDuplicated(lentic_df$reach_id),
+          setequal(lentic_df$reach_id, basin_ids),
+          !anyNA(lentic_df$is_lentic))
+cat("Lentic reaches:", sum(lentic_df$is_lentic), "of", nrow(lentic_df), "\n")
+
+lentic_out <- dplyr::select(lentic_df, reach_id, lentic_frac, is_lentic)
+write_csv(lentic_out, "../data/RVsummary_lentic_covariates.csv")
+saveRDS(lentic_out,   "../data/RVsummary_lentic_covariates.rds")
+
+# compare against local water bodies
+dir.create("../figs", showWarnings = FALSE, recursive = TRUE)
+p_lentic <- ggplot() +
+  geom_sf(data = wb, fill = "steelblue", color = NA, alpha = 0.6) +
+  geom_sf(data = dplyr::left_join(stream_edges_sf, lentic_out, by = "reach_id"),
+          aes(color = factor(is_lentic)), linewidth = 1) +
+  scale_color_manual(values = c("0" = "#440154", "1" = "#FDE725"),
+                     labels = c("0 lotic", "1 lentic"), name = NULL) +
+  labs(title = "Lentic vs lotic reaches") +
+  theme_void() +
+  theme(plot.background = element_rect(fill = "white", color = NA))
+p_lentic
+ggsave("../figs/lentic_vs_lotic_QA.png", p_lentic, width = 8, height = 8, dpi = 300, bg = "white")
 
 # ---- 9. Visualize -----------------------------------------------------------
 

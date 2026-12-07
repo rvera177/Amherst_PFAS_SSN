@@ -29,9 +29,6 @@ library(progress)
 panderOptions('digits',8)
 
 #I didn't remove outliers in my SSN models
-# since I was thinking that being able to predict why certain locations are extreme
-# with our limited covariates would be novel. 
-#It may be best to remove the certain outliers, I am not sure
 remove_outliers <- FALSE
 
 # ---- Analysis settings ----
@@ -50,6 +47,20 @@ knitr::opts_chunk$set(message = FALSE) # hide all warning messages in document
 # Run from the folder that contains data/ and scripts/
 if (basename(getwd()) != "data") setwd("data")
 source("../scripts/00 PFAS naming.R")   # PFAS compounds, functional groups and column-naming rules
+
+# Pooled sampling-event models (Sall, Sall_noKnightly) include random intercepts for sampling
+# event and site location, because the same sites were sampled in several events.
+# Single-event models (S1, S3, S4 and their Knightly-removed versions) have no random effects.
+# Model selection (5.2) compares fixed-effect combinations using ML; final fits (5.4) use REML.
+rand_formula <- ~ event_f + locID_f
+is_pooled    <- function(ev) grepl("^Sall", ev)   # Sall and Sall_noKnightly
+
+fit_one <- function(formula, ssn, est, use_random, rand_formula) {
+  a <- list(formula = formula, ssn.object = ssn, tailup_type = "exponential",
+            additive = "afvArea", estmethod = est)
+  if (use_random) a$random <- rand_formula
+  do.call(SSN2::ssn_lm, a)
+}
 
 #------ 2.  Functions used in data analysis---------  
 
@@ -73,6 +84,8 @@ source(file = "../scripts/helperfnxs/ssn_formula_all_combo_function.R")
 
 # Import every event's SSN object created in script 03 (../ssnobj/PFAS_NHDHR_<event>.ssn)
 ssn_paths <- list.files("../ssnobj", pattern = "^PFAS_NHDHR_.*\\.ssn$", full.names = TRUE)
+#ssn_paths <- ssn_paths[!grepl("Sall", basename(ssn_paths))]   # remove to include the combined object
+
 stopifnot("No .ssn folders found in ../ssnobj - run script 03 first" = length(ssn_paths) > 0)
 ssn_list <- ssn_paths |>
   purrr::set_names(sub("^PFAS_NHDHR_(.*)\\.ssn$", "\\1", basename(ssn_paths))) |>
@@ -98,7 +111,6 @@ ssn_list <- ssn_list |>
     ssn_obj
   })
 
-
 # ------ 4. Bring in covariate data----------  
 
 #Reach-based covariate data to join to observation and predictions sites.  
@@ -121,7 +133,7 @@ ssn_list <- ssn_list |>
 # lentic_reach_data.csv is an external input; it is not produced by scripts 01-03.
 reach_data <- readRDS("../data/RVsummary_basin_covariates.rds") |>
   left_join(readRDS("../data/RVsummary_rca_covariates.rds"), by = "reach_id") |>
-  left_join(read_csv("../data/lentic_reach_data.csv") |>
+  left_join(readRDS("../data/RVsummary_lentic_covariates.rds") |>
               dplyr::select(reach_id, is_lentic), by = "reach_id") |>
   left_join(readRDS("../data/RVsummary_riparian_covariates.rds"), by = "reach_id")
 
@@ -132,6 +144,7 @@ covariate_groups               <- cov_lists$groups
 all_modeling_covariates        <- cov_lists$all_modeling_covariates
 continuous_modeling_covariates <- cov_lists$continuous_modeling_covariates
 binary_modeling_covariates      <- cov_lists$binary_modeling_covariates
+
 
 cat("Total continuous covariates:", length(continuous_modeling_covariates), "\n")
 cat("Total binary covariates:    ", length(binary_modeling_covariates), "\n")
@@ -151,11 +164,17 @@ ssn_obj_list <- ssn_list |>
       dplyr::select(
         rid, pid, ratio, snapdist, upDist, afvArea,
         locID, netID, site_id, reach_id, ssnid,
+        dplyr::any_of(if (is_pooled(event_name)) "Sampling_Event" else character()),
         dplyr::any_of(pfas_compounds),
         netgeom
       ) |>
       dplyr::left_join(reach_data, by = "reach_id")
-    
+    if (is_pooled(event_name)) {
+      stopifnot("Sampling_Event not in the obs table - check script 03" =
+                  "Sampling_Event" %in% names(obs_covariates))
+      obs_covariates <- obs_covariates |>
+        dplyr::mutate(event_f = factor(Sampling_Event), locID_f = factor(locID))
+    }
     cat("  Obs covariates joined:",
         nrow(obs_covariates), "sites |",
         ncol(obs_covariates), "columns\n")
@@ -354,6 +373,18 @@ ssn_obj_list <- ssn_list |>
     ) |>
       sf::st_as_sf()
     
+    # Pooled models have random effects, so the prediction table needs the same grouping columns.
+    # "none" is a level that wasn't in the fitting data, so the random effects contribute zero
+    # (predictions are for the average sampling event and an unsampled location).
+    if (is_pooled(event_name)) {
+      preds_covariates_std$event_f <- factor("none", levels = c(levels(obs_covariates_s$event_f), "none"))
+      preds_covariates_std$locID_f <- factor("none", levels = c(levels(obs_covariates_s$locID_f), "none"))
+    }
+    
+    pop_cols <- grep("^pop_density", names(preds_covariates_std), value = TRUE)
+    stopifnot("NA/NaN in prediction pop-density covariates - rerun script 03" =
+                !anyNA(sf::st_drop_geometry(preds_covariates_std)[, pop_cols]))
+    
     saveRDS(preds_covariates_std,
             paste0("../data/", event_name,
                    "_PFAS_preds_covariates_df_standardized.RDS"))
@@ -396,7 +427,7 @@ purrr::imap(ssn_obj_list, function(ev, event_name) {
 ##--- 5.1 Covariates Forumla list---------
 # Covariate groups developed in script 02_SSN_Covariates 
 npdes_cov       <- covariate_groups$npdes
-impervious_cov  <- covariate_groups$impervious
+impervious_cov  <- c(covariate_groups$impervious, covariate_groups$population)
 agriculture_cov <- covariate_groups$agriculture
 baseflow_cov    <- covariate_groups$baseflow
 soil_cov        <- covariate_groups$soil
@@ -481,6 +512,7 @@ print(head(ssn_formula_list, 10)) # check the first few formulas
     purrr::imap(function(ev, event_name) {
       
       cat("  Fitting models — Event:", event_name, "\n")
+      use_random <- is_pooled(event_name)
       
       ssn_obj_obspreds_std <- ev$ssn_obj_obspreds_std
       key_compounds        <- ev$key_compounds
@@ -501,9 +533,12 @@ print(head(ssn_formula_list, 10)) # check the first few formulas
       # If the data, formula set or compound list changed since
       # the checkpoints were written, clear them so everything is refit.
       # (Only checkpoints from a crashed run with IDENTICAL inputs are reused.)
-      fit_signature <- rlang::hash(list(
+      sig_inputs <- list(
         ssn_formula_list, key_compounds,
-        sf::st_drop_geometry(SSN2::ssn_get_data(ssn_obj_obspreds_std, name = "obs"))))
+        sf::st_drop_geometry(SSN2::ssn_get_data(ssn_obj_obspreds_std, name = "obs")))
+      if (use_random) sig_inputs <- c(sig_inputs, list(deparse1(rand_formula)))
+      fit_signature <- rlang::hash(sig_inputs)
+      
       sig_file <- file.path(results_dir, "_signature.RDS")
       if (!file.exists(sig_file) || !identical(readRDS(sig_file), fit_signature)) {
         unlink(list.files(results_dir, pattern = "\\.rds$", full.names = TRUE))
@@ -536,7 +571,8 @@ print(head(ssn_formula_list, 10)) # check the first few formulas
                 .combine = dplyr::bind_rows,
                 .packages = c("SSN2", "dplyr", "purrr", "stringr"),
                 .export = c("ssn_obj_obspreds_std", "ssn_formula_list",
-                            "key_compounds", "results_dir"),
+                            "key_compounds", "results_dir",
+                            "fit_one", "use_random", "rand_formula"),
                 .options.snow = opts) %dopar% {
                   out_file <- file.path(results_dir,
                                         paste0("compound_", key_compounds[[i]], ".rds"))
@@ -551,12 +587,9 @@ print(head(ssn_formula_list, 10)) # check the first few formulas
                   
                   result <- purrr::map(.x = formula_list,
                                        .f = function(x) {
-                                         tryCatch({SSN2::glance(SSN2::ssn_lm(
-                                           formula     = x,
-                                           ssn.object  = ssn_obj_obspreds_std,
-                                           tailup_type = "exponential",
-                                           additive    = "afvArea",
-                                           estmethod   = "ml")) |>
+                                         tryCatch({SSN2::glance(fit_one(
+                                           x, ssn_obj_obspreds_std, "ml",
+                                           use_random, rand_formula)) |>
                                              dplyr::mutate(
                                                response_var  = stringr::str_split_i(
                                                  deparse1(x), " ~ ", 1),
@@ -635,14 +668,13 @@ best_models_list <- ssn_fits_list |>
     dir.create("../outputs", showWarnings = FALSE)
     saveRDS(
       best |> dplyr::bind_rows(),
-      paste0("../outputs/", event_name,
-             "_PFAS_best_model_fit_diagnostics_table.RDS"))
+      paste0("../outputs/", event_name, "_PFAS_best_model_fit_diagnostics_table.RDS"))
     cat(event_name, "— compounds with retained models:", length(best), "\n")
     best
   })
 
 DT::datatable(
-  best_models_list[["S3"]] |>
+  best_models_list[[1]] |>
     dplyr::bind_rows() |>
     dplyr::mutate(dplyr::across(where(is.numeric), ~round(.x, 2))),
   extensions = "FixedColumns",
@@ -700,12 +732,9 @@ fit_model_ls_list <- best_models_list |>
         names(loop_model_ls) <- names(x)
         
         for (i in seq_len(length(x))) {
-          loop_model_ls[[i]] <- SSN2::ssn_lm(
-            formula     = x[[i]],
-            ssn.object  = ssn_obj_obspreds_std,  # ← per-event object
-            tailup_type = "exponential",
-            additive    = "afvArea",
-            estmethod   = final_estmethod)  # selection above always used "ml"
+          loop_model_ls[[i]] <- fit_one(
+            x[[i]], ssn_obj_obspreds_std, final_estmethod,
+            is_pooled(event_name), rand_formula)
         }
         loop_model_ls
       })
@@ -726,6 +755,18 @@ fit_model_ls_list <- best_models_list |>
       skipped_compounds = skipped)
   })
 
+# We report the pseudo-R2 of the final (REML) fits. Section (5.2) used ML for selection between models,
+#so the pseudo.r.squared column in best_models_list is the ML value and is only used for ranking.
+# final model reports are in REML fits
+best_models_list <- purrr::imap(best_models_list, function(best_PFAS_models, event_name) {
+  fits <- fit_model_ls_list[[event_name]]$fit_model_ls
+  purrr::imap(best_PFAS_models, function(x, compound) {
+    if (is.null(fits[[compound]])) return(x)
+    x$pseudo_r2_final <- unname(purrr::map_dbl(fits[[compound]],
+                                               \(m) SSN2::glance(m)$pseudo.r.squared))
+    x
+  })
+})
 
 #----- 6. Model evaluation and diagnostics---------
 
@@ -797,8 +838,7 @@ indv_model_summary_ls_list <- fit_model_ls_list |>
         
         # Only save CSVs if we got at least one successful model
         if (nrow(modsuite_glance_df) > 0) {
-          out_prefix <- paste0("../outputs/model_summ_tables/",
-                               event_name, "_",
+          out_prefix <- paste0("../outputs/model_summ_tables/", event_name, "_",
                                y$response_var[nrow(modsuite_glance_df)])
           readr::write_csv(modsuite_glance_df,
                            paste0(out_prefix, "_modsuite_glance.csv"))
@@ -824,20 +864,18 @@ indv_model_summary_ls_list <- fit_model_ls_list |>
 
 ##----6.2. Comparing Raw vs log1p scale models--------
 
-# AIC cannot compare log vs linear models - different likelihoods, different
+# AIC cannot compare log vs linear models because they have different likelihoods, different
 # scales. We use AIC-weighted LOOCV RMSPE from Section 6.1 (true out-of-sample
 # performance) as the comparison metric.
 #
-# Raw RMSPE is in ng/L; log1p RMSPE is in log(ng/L+1). Direct comparison is
-# not possible, so we normalize each RMSPE by the mean observed value on its own scale
-# to produce a dimensionless CV-RMSPE, comparable across both scales and all
-# 49 compounds.
-#
-# Compounds with less than 5% CV-RMSPE difference default to the raw scale for
-# interpretability in ng/L
-#
-# final_key_compounds gives one winning variable per compound
-#(one model per compound, either log or raw)
+# Raw RMSPE is in ng/L; log1p RMSPE is in log(ng/L+1), which is then backtransformed to ng/L. 
+#Direct comparison is not possible, So the log1p models' leave-one-out predictions are back-transformed
+# to ng/L and both scales are scored in ng/L, then divided by the same mean observed
+# concentration (ng/L) to give a dimensionless CV-RMSPE that is comparable across both scales and
+# all 49 compounds. Back-transformed log1p predictions estimate the median, not the mean, so they
+# can be biased low for skewed data.
+
+# final_key_compounds gives one winning variable per compound , either log or raw
 
 final_key_compounds_list <- best_models_list |>
   purrr::imap(function(best_PFAS_models, event_name) {
@@ -901,25 +939,29 @@ final_key_compounds_list <- best_models_list |>
         dplyr::arrange(rank) |>
         dplyr::pull(AIC_weight_i)
       
-      rmspe_log_ng_per_L <- purrr::map2_dbl(
-        log_models, log_weights,
-        function(m, w) {
-          aug     <- SSN2::augment(m) |> sf::st_drop_geometry()
-          obs_ng  <- expm1(aug[[log_compound]])
-          pred_ng <- expm1(aug$.fitted)
-          sqrt(mean((obs_ng - pred_ng)^2, na.rm = TRUE)) * w
-        }
-      ) |> sum()
+      rmspe_each <- purrr::map_dbl(log_models, function(m) {
+        tryCatch({
+          cvp    <- SSN2::loocv(m, cv_predict = TRUE)$cv_predict   # leave-one-out predictions, log1p scale
+          obs_ng <- expm1(SSN2::augment(m)[[log_compound]])
+          sqrt(mean((obs_ng - expm1(cvp))^2, na.rm = TRUE))
+        }, error = function(e) {
+          message(event_name, " — LOOCV failed for a ", log_compound, " model: ", conditionMessage(e))
+          NA_real_
+        })
+      })
+      ok <- !is.na(rmspe_each)
+      # weights are renormalised over the models that did fit; NA if none did
+      rmspe_log_ng_per_L <- if (any(ok)) sum(rmspe_each[ok] * log_weights[ok]) / sum(log_weights[ok]) else NA_real_
       
       obs_mean_raw <- obs_covariates_s |> sf::st_drop_geometry() |>
         dplyr::pull(dplyr::all_of(compound)) |> mean(na.rm = TRUE)
-      obs_mean_log <- obs_covariates_s |> sf::st_drop_geometry() |>
-        dplyr::pull(dplyr::all_of(log_compound)) |> mean(na.rm = TRUE)
       
       cv_rmspe_raw <- loocv_raw$rmspe_wtd / obs_mean_raw
-      cv_rmspe_log <- loocv_log$rmspe_wtd / obs_mean_log
+      cv_rmspe_log <- rmspe_log_ng_per_L / obs_mean_raw # keeping the comparisons between models in ng/L
       pct_diff     <- round(100 * (cv_rmspe_raw - cv_rmspe_log) / cv_rmspe_raw, 1)
-      better       <- ifelse(cv_rmspe_log < cv_rmspe_raw, "log1p", "raw")
+      # if the log1p LOOCV could not be computed, fall back to raw (reported as no difference)
+      better       <- ifelse(is.na(cv_rmspe_log) || cv_rmspe_log >= cv_rmspe_raw, "raw", "log1p")
+      pct_diff[is.na(pct_diff)] <- 0
       
       scale_comparison_ls[[compound]] <- data.frame(
         compound             = compound,
@@ -1285,5 +1327,5 @@ for (nm in c("ssn_obj_list", "fit_model_ls_list", "best_models_list",
 saveRDS(
   purrr::map(diagnostics_plot_ls_list,
              \(ev) purrr::map(ev, \(x) list(obspreds_df = x$obspreds_df))),
-  "../outputs/diagnostics_plot_ls_list.RDS")
+  paste0("../outputs/diagnostics_plot_ls_list.RDS"))
 
